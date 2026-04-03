@@ -297,6 +297,16 @@ export async function getAnthropicClient({
     return new AnthropicVertex(vertexArgs) as unknown as Anthropic
   }
 
+  // OpenAI-Compatible provider (DeepSeek, Qwen, GLM, etc.)
+  // Activated by setting CLAUDE_CODE_USE_OPENAI_COMPAT=1
+  // Required env vars:
+  //   OPENAI_COMPAT_API_KEY   — your provider's API key
+  //   OPENAI_COMPAT_BASE_URL  — provider base URL, e.g. https://api.deepseek.com/v1
+  //   OPENAI_COMPAT_MODEL     — (optional) override model name, e.g. deepseek-chat
+  if (isEnvTruthy(process.env.CLAUDE_CODE_USE_OPENAI_COMPAT)) {
+    return createOpenAICompatClient(ARGS)
+  }
+
   // Determine authentication method based on available tokens
   const clientConfig: ConstructorParameters<typeof Anthropic>[0] = {
     apiKey: isClaudeAISubscriber() ? null : apiKey || getAnthropicApiKey(),
@@ -313,6 +323,601 @@ export async function getAnthropicClient({
   }
 
   return new Anthropic(clientConfig)
+}
+
+/**
+ * Create an OpenAI-compatible client that wraps the Anthropic SDK interface.
+ *
+ * We use the Anthropic SDK's `baseURL` + `apiKey` option combined with the
+ * fact that most OpenAI-compatible APIs accept standard Bearer-token auth and
+ * expose a /v1/messages-like endpoint.
+ *
+ * However, since the wire format differs (OpenAI uses /chat/completions,
+ * Anthropic uses /messages), we use a fetch interceptor that:
+ *   1. Rewrites the request URL from /messages → /chat/completions
+ *   2. Translates the Anthropic-format request body to OpenAI format
+ *   3. Translates the OpenAI-format response back to Anthropic format
+ *
+ * This approach keeps all upstream code unchanged — it still calls
+ * `anthropic.beta.messages.create(...)` exactly as before.
+ *
+ * Env vars:
+ *   OPENAI_COMPAT_BASE_URL   e.g. https://api.deepseek.com/v1
+ *   OPENAI_COMPAT_API_KEY    your provider API key
+ *   OPENAI_COMPAT_MODEL      (optional) override the model name used in the request
+ */
+function createOpenAICompatClient(
+  ARGS: Record<string, unknown>,
+): Anthropic {
+  const baseUrl =
+    process.env.OPENAI_COMPAT_BASE_URL?.replace(/\/$/, '') ||
+    'https://api.openai.com/v1'
+  const apiKey = process.env.OPENAI_COMPAT_API_KEY || process.env.ANTHROPIC_API_KEY || ''
+  const modelOverride = process.env.OPENAI_COMPAT_MODEL
+
+  logForDebugging(
+    `[OpenAI-Compat] Using base URL: ${baseUrl}, model override: ${modelOverride ?? 'none'}`,
+  )
+
+  /**
+   * Intercept fetch calls made by the Anthropic SDK and translate them to
+   * OpenAI-compatible format on the fly.
+   */
+  const compatFetch: ClientOptions['fetch'] = async (input, init) => {
+    // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
+    const origUrl = input instanceof Request ? input.url : String(input)
+    // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
+    const origHeaders = new Headers(init?.headers)
+
+    // Determine if this is a messages API call
+    const isMessagesCall = origUrl.includes('/messages')
+    if (!isMessagesCall) {
+      // Non-messages calls (e.g. token counting): attempt pass-through
+      return globalThis.fetch(input, init)
+    }
+
+    // Parse the Anthropic-format body
+    let anthropicBody: Record<string, unknown> = {}
+    if (init?.body) {
+      try {
+        anthropicBody =
+          typeof init.body === 'string'
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : {}
+      } catch {
+        anthropicBody = {}
+      }
+    }
+
+    // Build OpenAI-format request
+    const openAIBody = convertAnthropicToOpenAI(anthropicBody, modelOverride)
+    const isStream = openAIBody.stream === true
+
+    // Build the OpenAI endpoint URL
+    const targetUrl = `${baseUrl}/chat/completions`
+
+    // Use Authorization: Bearer instead of x-api-key
+    // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
+    const newHeaders = new Headers()
+    newHeaders.set('Content-Type', 'application/json')
+    newHeaders.set('Authorization', `Bearer ${apiKey}`)
+    // Forward any custom headers except Anthropic-specific ones
+    for (const [key, value] of origHeaders.entries()) {
+      const lkey = key.toLowerCase()
+      if (
+        lkey === 'x-api-key' ||
+        lkey === 'anthropic-version' ||
+        lkey === 'anthropic-beta'
+      ) {
+        continue
+      }
+      newHeaders.set(key, value)
+    }
+
+    logForDebugging(`[OpenAI-Compat] → POST ${targetUrl} model=${String(openAIBody.model)}`)
+
+    const resp = await globalThis.fetch(targetUrl, {
+      method: 'POST',
+      headers: newHeaders,
+      body: JSON.stringify(openAIBody),
+      signal: init?.signal as AbortSignal | undefined,
+    })
+
+    if (!resp.ok) {
+      // Pass error responses through as-is.
+      // Convert the body to an Anthropic-compatible error JSON so the SDK can parse it.
+      let errText = ''
+      try { errText = await resp.text() } catch { errText = '' }
+      logForDebugging(`[OpenAI-Compat] Error response ${resp.status}: ${errText}`)
+      // Attempt to wrap in Anthropic error shape; fall back to raw text
+      let errBody: string
+      try {
+        const parsed = JSON.parse(errText) as Record<string, unknown>
+        // OpenAI error shape: { error: { message, type, code } }
+        const msg = (parsed.error as Record<string, unknown>)?.message ?? errText
+        errBody = JSON.stringify({ type: 'error', error: { type: 'api_error', message: msg } })
+      } catch {
+        errBody = JSON.stringify({ type: 'error', error: { type: 'api_error', message: errText } })
+      }
+      return new Response(errBody, {
+        status: resp.status,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+
+    if (isStream) {
+      // Convert OpenAI SSE stream → Anthropic SSE stream
+      return convertOpenAIStreamToAnthropic(resp, anthropicBody)
+    }
+
+    // Non-streaming: convert response JSON
+    const openAIResp = (await resp.json()) as Record<string, unknown>
+    const anthropicResp = convertOpenAIResponseToAnthropic(openAIResp, anthropicBody)
+    return new Response(JSON.stringify(anthropicResp), {
+      status: resp.status,
+      headers: { 'Content-Type': 'application/json' },
+    })
+  }
+
+  // Use Anthropic SDK with a fake base URL — all actual requests are intercepted
+  // and redirected by compatFetch above.
+  // NOTE: The Anthropic SDK appends "/v1" to the baseURL automatically when the
+  // path starts with "/v1/messages". To avoid a double "/v1" in the final URL
+  // that our compatFetch intercepts, we use a base URL WITHOUT the "/v1" suffix.
+  const clientConfig: ConstructorParameters<typeof Anthropic>[0] = {
+    apiKey: 'openai-compat-placeholder', // not used, compatFetch handles auth
+    baseURL: 'https://anthropic-compat-placeholder.internal', // NO trailing /v1 — SDK adds it
+    fetch: compatFetch,
+    maxRetries: (ARGS.maxRetries as number) ?? 0,
+    timeout: (ARGS.timeout as number) ?? 600_000,
+    dangerouslyAllowBrowser: true,
+  }
+
+  return new Anthropic(clientConfig)
+}
+
+// ============================================================
+// Anthropic ↔ OpenAI format converters
+// ============================================================
+
+/**
+ * Convert an Anthropic-format messages request body to OpenAI chat/completions format.
+ */
+function convertAnthropicToOpenAI(
+  body: Record<string, unknown>,
+  modelOverride?: string,
+): Record<string, unknown> {
+  const model = modelOverride || (body.model as string) || 'gpt-4o'
+
+  // Convert messages: Anthropic uses content arrays, OpenAI uses string or parts
+  const rawMessages = (body.messages as Array<Record<string, unknown>>) || []
+  const messages: Array<Record<string, unknown>> = []
+
+  // Inject system prompt as a system message if present
+  if (body.system) {
+    const systemContent = Array.isArray(body.system)
+      ? (body.system as Array<Record<string, unknown>>)
+          .filter((b) => b.type === 'text')
+          .map((b) => b.text as string)
+          .join('\n')
+      : (body.system as string)
+    messages.push({ role: 'system', content: systemContent })
+  }
+
+  for (const msg of rawMessages) {
+    const role = msg.role as string
+    const content = msg.content
+
+    if (typeof content === 'string') {
+      messages.push({ role, content })
+      continue
+    }
+
+    if (!Array.isArray(content)) {
+      messages.push({ role, content: String(content ?? '') })
+      continue
+    }
+
+    // Convert content array
+    const textParts: Array<Record<string, unknown>> = []
+    const toolCalls: Array<Record<string, unknown>> = []   // for assistant → OpenAI tool_calls
+    const toolResults: Array<Record<string, unknown>> = [] // for user → separate tool messages
+
+    for (const block of content as Array<Record<string, unknown>>) {
+      switch (block.type) {
+        case 'text':
+          textParts.push({ type: 'text', text: block.text as string })
+          break
+        case 'image': {
+          const src = block.source as Record<string, unknown>
+          if (src?.type === 'base64') {
+            textParts.push({
+              type: 'image_url',
+              image_url: {
+                url: `data:${src.media_type as string};base64,${src.data as string}`,
+              },
+            })
+          } else if (src?.type === 'url') {
+            textParts.push({
+              type: 'image_url',
+              image_url: { url: src.url as string },
+            })
+          }
+          break
+        }
+        case 'tool_use':
+          // Assistant is invoking a tool — convert to OpenAI tool_calls format
+          toolCalls.push({
+            id: block.id as string,
+            type: 'function',
+            function: {
+              name: block.name as string,
+              arguments:
+                typeof block.input === 'string'
+                  ? block.input
+                  : JSON.stringify(block.input ?? {}),
+            },
+          })
+          break
+        case 'tool_result': {
+          // Tool execution result — emit as a separate "tool" role message
+          // The content can be a string or an array of content blocks
+          let resultContent: string
+          if (typeof block.content === 'string') {
+            resultContent = block.content
+          } else if (Array.isArray(block.content)) {
+            resultContent = (block.content as Array<Record<string, unknown>>)
+              .filter((b) => b.type === 'text')
+              .map((b) => b.text as string)
+              .join('\n')
+          } else {
+            resultContent = JSON.stringify(block.content ?? '')
+          }
+          toolResults.push({
+            role: 'tool',
+            tool_call_id: block.tool_use_id as string,
+            content: resultContent,
+          })
+          break
+        }
+        default:
+          break
+      }
+    }
+
+    // Build the assistant message:
+    // - If there are tool_calls, emit them (OpenAI format)
+    // - Text content becomes the message content (can be null/empty when only tool calls)
+    if (role === 'assistant') {
+      const textContent = textParts
+        .filter((p) => p.type === 'text')
+        .map((p) => p.text as string)
+        .join('')
+      const assistantMsg: Record<string, unknown> = {
+        role: 'assistant',
+        content: textContent || null,
+      }
+      if (toolCalls.length > 0) {
+        assistantMsg.tool_calls = toolCalls
+      }
+      messages.push(assistantMsg)
+    } else {
+      // User or other role: push text parts as content
+      if (textParts.length > 0) {
+        messages.push({
+          role,
+          content:
+            textParts.length === 1 && textParts[0].type === 'text'
+              ? (textParts[0].text as string)
+              : textParts,
+        })
+      }
+    }
+
+    // Tool results are always separate "tool" role messages
+    for (const tr of toolResults) {
+      messages.push(tr)
+    }
+  }
+
+  // Convert tools
+  const tools = ((body.tools as Array<Record<string, unknown>>) || []).map(
+    (t) => ({
+      type: 'function',
+      function: {
+        name: t.name as string,
+        description: (t.description as string) || '',
+        parameters: (t.input_schema as Record<string, unknown>) || { type: 'object', properties: {} },
+      },
+    }),
+  )
+
+  // Convert tool_choice
+  let toolChoice: unknown = undefined
+  if (body.tool_choice) {
+    const tc = body.tool_choice as Record<string, unknown>
+    if (tc.type === 'auto') toolChoice = 'auto'
+    else if (tc.type === 'any') toolChoice = 'required'
+    else if (tc.type === 'tool') {
+      toolChoice = { type: 'function', function: { name: tc.name as string } }
+    }
+  }
+
+  const result: Record<string, unknown> = {
+    model,
+    messages,
+    max_tokens: body.max_tokens,
+    stream: body.stream ?? false,
+    ...(body.temperature !== undefined && { temperature: body.temperature }),
+    ...(tools.length > 0 && { tools }),
+    ...(toolChoice !== undefined && { tool_choice: toolChoice }),
+  }
+
+  return result
+}
+
+/**
+ * Convert an OpenAI non-streaming response to Anthropic format.
+ */
+function convertOpenAIResponseToAnthropic(
+  resp: Record<string, unknown>,
+  originalBody: Record<string, unknown>,
+): Record<string, unknown> {
+  const choice = ((resp.choices as Array<Record<string, unknown>>) || [])[0] || {}
+  const message = (choice.message as Record<string, unknown>) || {}
+  const usage = (resp.usage as Record<string, unknown>) || {}
+
+  const content: Array<Record<string, unknown>> = []
+
+  if (message.content && typeof message.content === 'string' && message.content.length > 0) {
+    content.push({ type: 'text', text: message.content })
+  }
+
+  // Convert tool calls
+  for (const tc of (message.tool_calls as Array<Record<string, unknown>>) || []) {
+    const fn = (tc.function as Record<string, unknown>) || {}
+    let parsedInput: unknown = {}
+    try {
+      parsedInput = JSON.parse(fn.arguments as string)
+    } catch {
+      parsedInput = { _raw: fn.arguments }
+    }
+    content.push({
+      type: 'tool_use',
+      id: (tc.id as string) || `toolu_${Math.random().toString(36).slice(2)}`,
+      name: fn.name as string,
+      input: parsedInput,
+    })
+  }
+
+  const finishReason = choice.finish_reason as string
+  const stopReason =
+    finishReason === 'tool_calls' ? 'tool_use'
+    : finishReason === 'length' ? 'max_tokens'
+    : 'end_turn'
+
+  return {
+    id: (resp.id as string) || `msg_openaicompat_${Date.now()}`,
+    type: 'message',
+    role: 'assistant',
+    content,
+    model: (resp.model as string) || (originalBody.model as string) || '',
+    stop_reason: stopReason,
+    stop_sequence: null,
+    usage: {
+      input_tokens: (usage.prompt_tokens as number) || 0,
+      output_tokens: (usage.completion_tokens as number) || 0,
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 0,
+    },
+  }
+}
+
+/**
+ * Convert an OpenAI SSE stream response into an Anthropic SSE stream response.
+ *
+ * Anthropic SSE event types used by this codebase:
+ *   message_start, content_block_start, content_block_delta,
+ *   content_block_stop, message_delta, message_stop
+ *
+ * OpenAI SSE format:
+ *   data: {"id":"...","choices":[{"delta":{"content":"..."},...}],...}
+ *   data: [DONE]
+ */
+function convertOpenAIStreamToAnthropic(
+  resp: Response,
+  originalBody: Record<string, unknown>,
+): Response {
+  if (!resp.body) {
+    return new Response('data: [DONE]\n\n', {
+      headers: { 'Content-Type': 'text/event-stream' },
+    })
+  }
+
+  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
+  const writer = writable.getWriter()
+  const encoder = new TextEncoder()
+  const decoder = new TextDecoder()
+
+  let messageId = `msg_openaicompat_${Date.now()}`
+  let sentMessageStart = false
+  let blockIndex = 0
+  // Track tool call accumulation: index → {id, name, arguments}
+  const toolCallAccum: Record<number, { id: string; name: string; arguments: string; _blockIndex?: number }> = {}
+  // Track which text/tool blocks we've opened
+  let textBlockOpened = false
+  let toolBlocksOpened: Set<number> = new Set()
+
+  function sendEvent(type: string, data: unknown): void {
+    const line = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`
+    writer.write(encoder.encode(line)).catch(() => {})
+  }
+
+  async function processStream(): Promise<void> {
+    const reader = resp.body!.getReader()
+    let buffer = ''
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+
+        const lines = buffer.split('\n')
+        buffer = lines.pop() ?? ''
+
+        for (const line of lines) {
+          const trimmed = line.trim()
+          if (!trimmed.startsWith('data:')) continue
+
+          const raw = trimmed.slice(5).trim()
+          if (raw === '[DONE]') continue
+
+          let chunk: Record<string, unknown>
+          try {
+            chunk = JSON.parse(raw) as Record<string, unknown>
+          } catch {
+            continue
+          }
+
+          if (!sentMessageStart) {
+            messageId = (chunk.id as string) || messageId
+            sentMessageStart = true
+            sendEvent('message_start', {
+              type: 'message_start',
+              message: {
+                id: messageId,
+                type: 'message',
+                role: 'assistant',
+                content: [],
+                model: (chunk.model as string) || (originalBody.model as string) || '',
+                stop_reason: null,
+                stop_sequence: null,
+                usage: { input_tokens: 0, output_tokens: 0 },
+              },
+            })
+          }
+
+          const choices = (chunk.choices as Array<Record<string, unknown>>) || []
+          for (const choice of choices) {
+            const delta = (choice.delta as Record<string, unknown>) || {}
+            const finishReason = choice.finish_reason as string | null
+
+            // Handle text content delta
+            if (typeof delta.content === 'string' && delta.content.length > 0) {
+              if (!textBlockOpened) {
+                textBlockOpened = true
+                sendEvent('content_block_start', {
+                  type: 'content_block_start',
+                  index: blockIndex,
+                  content_block: { type: 'text', text: '' },
+                })
+                blockIndex++
+              }
+              sendEvent('content_block_delta', {
+                type: 'content_block_delta',
+                index: blockIndex - 1,
+                delta: { type: 'text_delta', text: delta.content },
+              })
+            }
+
+            // Handle tool call deltas
+            for (const tc of (delta.tool_calls as Array<Record<string, unknown>>) || []) {
+              const tcIndex = (tc.index as number) || 0
+              const fn = (tc.function as Record<string, unknown>) || {}
+
+              if (!toolCallAccum[tcIndex]) {
+                toolCallAccum[tcIndex] = {
+                  id: (tc.id as string) || `toolu_${Math.random().toString(36).slice(2)}`,
+                  name: (fn.name as string) || '',
+                  arguments: '',
+                }
+              }
+
+              if (fn.name) {
+                toolCallAccum[tcIndex].name = fn.name as string
+              }
+              if (tc.id) {
+                toolCallAccum[tcIndex].id = tc.id as string
+              }
+
+              if (!toolBlocksOpened.has(tcIndex) && toolCallAccum[tcIndex].name) {
+                toolBlocksOpened.add(tcIndex)
+                sendEvent('content_block_start', {
+                  type: 'content_block_start',
+                  index: blockIndex,
+                  content_block: {
+                    type: 'tool_use',
+                    id: toolCallAccum[tcIndex].id,
+                    name: toolCallAccum[tcIndex].name,
+                    input: {},
+                  },
+                })
+                // Associate this block index with the tool call
+                toolCallAccum[tcIndex]._blockIndex = blockIndex
+                blockIndex++
+              }
+
+              if (fn.arguments && typeof fn.arguments === 'string') {
+                toolCallAccum[tcIndex].arguments += fn.arguments as string
+                const tBlockIndex = (toolCallAccum[tcIndex]._blockIndex as number) ?? blockIndex - 1
+                sendEvent('content_block_delta', {
+                  type: 'content_block_delta',
+                  index: tBlockIndex,
+                  delta: {
+                    type: 'input_json_delta',
+                    partial_json: fn.arguments,
+                  },
+                })
+              }
+            }
+
+            // Handle finish
+            if (finishReason) {
+              // Close all open content blocks
+              for (let i = 0; i < blockIndex; i++) {
+                sendEvent('content_block_stop', {
+                  type: 'content_block_stop',
+                  index: i,
+                })
+              }
+
+              const usageData = chunk.usage as Record<string, unknown> | undefined
+              const stopReason =
+                finishReason === 'tool_calls' ? 'tool_use'
+                : finishReason === 'length' ? 'max_tokens'
+                : 'end_turn'
+
+              sendEvent('message_delta', {
+                type: 'message_delta',
+                delta: { stop_reason: stopReason, stop_sequence: null },
+                usage: {
+                  output_tokens: (usageData?.completion_tokens as number) || 0,
+                },
+              })
+
+              sendEvent('message_stop', { type: 'message_stop' })
+            }
+          }
+        }
+      }
+    } catch (err) {
+      logForDebugging(`[OpenAI-Compat] Stream error: ${String(err)}`)
+    } finally {
+      writer.close().catch(() => {})
+    }
+  }
+
+  void processStream()
+
+  return new Response(readable, {
+    status: resp.status,
+    headers: {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    },
+  })
 }
 
 async function configureApiKeyHeaders(

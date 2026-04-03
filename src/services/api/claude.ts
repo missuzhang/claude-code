@@ -1537,7 +1537,9 @@ async function* queryModel(
   let lastRequestBetas: string[] | undefined
 
   const paramsFromContext = (retryContext: RetryContext) => {
-    const betasParams = [...betas]
+    // OpenAI-compatible providers do not support Anthropic Beta headers —
+    // the fetch interceptor in client.ts handles format translation instead.
+    const betasParams = getAPIProvider() === 'openaiCompat' ? [] : [...betas]
 
     // Append 1M beta dynamically for the Sonnet 1M experiment.
     if (
@@ -1594,7 +1596,9 @@ async function* queryModel(
       options.maxOutputTokensOverride ||
       getMaxOutputTokensForModel(options.model)
 
+    // OpenAI-compatible providers do not support Anthropic's extended thinking
     const hasThinking =
+      getAPIProvider() !== 'openaiCompat' &&
       thinkingConfig.type !== 'disabled' &&
       !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_THINKING)
     let thinking: BetaMessageStreamParams['thinking'] | undefined = undefined

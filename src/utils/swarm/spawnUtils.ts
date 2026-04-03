@@ -99,6 +99,11 @@ const TEAMMATE_ENV_VARS = [
   'CLAUDE_CODE_USE_BEDROCK',
   'CLAUDE_CODE_USE_VERTEX',
   'CLAUDE_CODE_USE_FOUNDRY',
+  'CLAUDE_CODE_USE_OPENAI_COMPAT',
+  // OpenAI-compatible provider settings
+  'OPENAI_COMPAT_BASE_URL',
+  'OPENAI_COMPAT_API_KEY',
+  'OPENAI_COMPAT_MODEL',
   // Custom API endpoint
   'ANTHROPIC_BASE_URL',
   // Config directory override

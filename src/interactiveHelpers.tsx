@@ -17,6 +17,7 @@ import { isQualifiedForGrove } from './services/api/grove.js';
 import { handleMcpjsonServerApprovals } from './services/mcpServerApproval.js';
 import { AppStateProvider } from './state/AppState.js';
 import { onChangeAppState } from './state/onChangeAppState.js';
+import { isAnthropicAuthEnabled } from './utils/auth.js';
 import { normalizeApiKeyForConfig } from './utils/authPortable.js';
 import { getExternalClaudeMdIncludes, getMemoryFiles, shouldShowClaudeMdExternalIncludesWarning } from './utils/claudemd.js';
 import { checkHasTrustDialogAccepted, getCustomApiKeyStatus, getGlobalConfig, saveGlobalConfig } from './utils/config.js';
@@ -106,6 +107,19 @@ export async function showSetupScreens(root: Root, permissionMode: PermissionMod
   ) {
     return false;
   }
+
+  // Skip the entire onboarding/login flow when using 3rd-party providers
+  // (OpenAI-compat, Bedrock, Vertex, Foundry). These providers have their own
+  // authentication mechanism via environment variables and don't need Anthropic OAuth.
+  if (!isAnthropicAuthEnabled()) {
+    completeOnboarding();
+    // Still need to accept trust and apply env vars so the rest of the session works
+    setSessionTrustAccepted(true);
+    applyConfigEnvironmentVariables();
+    setImmediate(() => initializeTelemetryAfterTrust());
+    return false;
+  }
+
   const config = getGlobalConfig();
   let onboardingShown = false;
   if (!config.theme || !config.hasCompletedOnboarding // always show onboarding at least once
